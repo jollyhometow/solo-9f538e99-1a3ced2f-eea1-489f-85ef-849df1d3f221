@@ -26,6 +26,21 @@ The unique true merge base of A=main@T and B=feature/login@L4 is **M6**
 while T was committed afterwards.  A depth-1 clone only knows T, F and the
 payments tip and therefore fails to find any common ancestor.
 
+Two extra scenarios are added for the shallow-history verifier:
+
+1. ``release/hotfix-ttl``: a long *linear* branch forked at A1 with five of
+   its own commits.  Its merge base with main stays A1 forever.  With a small
+   budget the resolver reaches A1 while A1's own parent (and therefore its
+   full ancestry) is still missing: a correct verifier must already accept
+   A1 as the unique base ("history incomplete, base still provable"), while
+   the old "candidate may not sit on the shallow cut" rule rejected it.
+
+2. ``criss/x`` and ``criss/y``: a textbook **criss-cross** pair — two
+   branches that each merge the other's tip — whose real graph has *two*
+   merge bases (X1, Y1).  A truncated graph can surface only one of them;
+   the verifier must keep the unrelated shallow cut in view and refuse to
+   certify the first common ancestor it found as the unique base.
+
 The builder is stdlib-only so it can run inside the Docker image at build
 time and inside the test suite.
 """
@@ -60,11 +75,25 @@ DATES = {
     "L3": "2026-01-15T09:00:00+0000",
     "L4": "2026-01-16T09:00:00+0000",
     "T": "2026-01-17T09:00:00+0000",
+    # Long linear hotfix branch forked at A1 (verified-while-parents-missing).
+    "H1": "2026-01-19T09:00:00+0000",
+    "H2": "2026-01-20T09:00:00+0000",
+    "H3": "2026-01-21T09:00:00+0000",
+    "H4": "2026-01-22T09:00:00+0000",
+    "H5": "2026-01-23T09:00:00+0000",
+    # Criss-cross pair: two real (parallel) merge bases X1 and Y1.
+    "X1": "2026-01-25T09:00:00+0000",
+    "Y1": "2026-01-26T09:00:00+0000",
+    "MX": "2026-01-27T09:00:00+0000",
+    "MY": "2026-01-28T09:00:00+0000",
 }
 
 TARGET_BRANCH = "main"
 SOURCE_BRANCH = "feature/login"
 EXTRA_BRANCH = "feature/payments"
+HOTFIX_BRANCH = "release/hotfix-ttl"
+CRISS_X_BRANCH = "criss/x"
+CRISS_Y_BRANCH = "criss/y"
 # Expected scenario anchors (subject substrings are used by tests).
 MERGE_BASE_SUBJECT = "main: add tracing middleware"
 
@@ -113,9 +142,11 @@ def _commit(repo: Path, message: str, date_key: str) -> str:
     return _git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
 
 
-def _merge(repo: Path, branch: str, message: str, date_key: str) -> str:
+def _merge(repo: Path, branch_or_sha: str, message: str, date_key: str) -> str:
     env = _date_env(DATES[date_key])
-    _git(["merge", "--no-ff", branch, "-m", message], cwd=repo, env=env)
+    # Accepting a raw SHA lets the criss-cross fixture merge a pinned commit
+    # instead of a moving branch tip.
+    _git(["merge", "--no-ff", branch_or_sha, "-m", message], cwd=repo, env=env)
     return _git(["rev-parse", "HEAD"], cwd=repo).stdout.strip()
 
 
@@ -268,6 +299,49 @@ def build_sample_repo(target: str | Path) -> dict[str, Any]:
            "SETTINGS = {'env': 'prod', 'timeout': 60, 'retries': 3}\n")
     shas["T"] = _commit(target, "main: tune settings for production", "T")
 
+    # ---- Long linear hotfix branch forked at A1 ------------------------------
+    # Its unique merge base with main is A1 for good.  The five tip-only
+    # commits keep the source side occupied across several deepen layers, so a
+    # modest budget reaches A1 while A1's own parent object is still absent.
+    _git(["branch", HOTFIX_BRANCH, shas["A1"]], cwd=target)
+    _git(["checkout", HOTFIX_BRANCH], cwd=target)
+    hotfix_topics = [
+        ("H1", "hotfix: shorten token ttl", "login_token_ttl = 600\n"),
+        ("H2", "hotfix: make ttl configurable", "login_token_ttl_env = 'LOGIN_TTL'\n"),
+        ("H3", "hotfix: add ttl guard", "assert login_token_ttl > 0\n"),
+        ("H4", "hotfix: document ttl override", "# override LOGIN_TTL in the environment\n"),
+        ("H5", "hotfix: ttl regression test", "def test_ttl_defaults():\n    assert True\n"),
+    ]
+    for key, message, line in hotfix_topics:
+        _write(target, "hotfix_ttl.py",
+               "# release/hotfix-ttl tracking file\n" + "".join(
+                   t[2] for t in hotfix_topics[: [k for k, *_ in hotfix_topics].index(key) + 1]))
+        shas[key] = _commit(target, message, key)
+    shas["H_TIP"] = shas["H5"]
+
+    # ---- Criss-cross pair: two genuine parallel merge bases ------------------
+    #     R ─ ... ─ A1 ─ X1 ─ MX(parents X1, Y1)        (branch criss/x)
+    #                  └ Y1 ─ MY(parents Y1, X1)        (branch criss/y)
+    # Full-graph merge-base(MX, MY) == {X1, Y1} (two bases, never unique).
+    _git(["branch", CRISS_X_BRANCH, shas["A1"]], cwd=target)
+    _git(["checkout", CRISS_X_BRANCH], cwd=target)
+    _write(target, "criss_x.py", "X1 = 'criss/x first side commit'\n")
+    shas["X1"] = _commit(target, "criss: x-side divergence commit", "X1")
+
+    _git(["branch", CRISS_Y_BRANCH, shas["A1"]], cwd=target)
+    _git(["checkout", CRISS_Y_BRANCH], cwd=target)
+    _write(target, "criss_y.py", "Y1 = 'criss/y first side commit'\n")
+    shas["Y1"] = _commit(target, "criss: y-side divergence commit", "Y1")
+
+    # Merge y's tip into x, then merge the *pinned pre-merge x tip* into y:
+    # this produces the classic criss-cross with two maximal common ancestors.
+    _git(["checkout", CRISS_X_BRANCH], cwd=target)
+    shas["MX"] = _merge(target, CRISS_Y_BRANCH,
+                        "Merge branch 'criss/y' into criss/x", "MX")
+    _git(["checkout", CRISS_Y_BRANCH], cwd=target)
+    shas["MY"] = _merge(target, shas["X1"],
+                        "Merge criss/x tip (pinned X1) into criss/y", "MY")
+
     # Leave the repository on the target branch (as a normal clone would see
     # main as HEAD).
     _git(["checkout", TARGET_BRANCH], cwd=target)
@@ -279,9 +353,16 @@ def build_sample_repo(target: str | Path) -> dict[str, Any]:
         "target_branch": TARGET_BRANCH,
         "source_branch": SOURCE_BRANCH,
         "extra_branch": EXTRA_BRANCH,
+        "hotfix_branch": HOTFIX_BRANCH,
+        "criss_x_branch": CRISS_X_BRANCH,
+        "criss_y_branch": CRISS_Y_BRANCH,
         "target_sha": shas["T"],
         "source_sha": shas["F"],
+        "hotfix_sha": shas["H_TIP"],
+        "criss_x_sha": shas["MX"],
+        "criss_y_sha": shas["MY"],
         "expected_merge_base_sha": shas["M6"],
+        "expected_hotfix_merge_base_sha": shas["A1"],
         "actual_merge_base_sha": true_base,
         "anchors": shas,
     }
@@ -311,7 +392,6 @@ def main(argv: list[str] | None = None) -> int:
         print("[fixture] WARNING: topology expectation mismatch", file=sys.stderr)
         return 1
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

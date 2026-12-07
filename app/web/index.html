@@ -67,7 +67,11 @@
       </label>
       <button id="go" type="submit">受理查询</button>
     </form>
-    <div class="hint">样例中真实唯一基点距两端各约 3 层：budget=6 可查实；budget ≤ 5 会判定无法查实并建议全量测试。</div>
+    <div class="hint">
+      main/feature/login：浅截断点全部退到基点之下才查实（budget=15，目标 8 层/提交 7 层、12 次补取）；
+      main/release/hotfix-ttl：基点 A1 自身仍在截断线上即可查实（budget=11，父提交尚未取齐）；
+      criss/x 与 criss/y 有两个真实基点，任何额度都判无法查实并建议全量测试。
+    </div>
   </section>
 
   <div id="result"></div>

@@ -78,6 +78,7 @@ class VerificationInfo(BaseModel):
     criterion: str
     merge_bases_all: list[str]
     candidate_is_shallow_boundary: bool | None
+    blocking_shallow_cuts: list[str] = []
     python_crosscheck_match: bool | None
     blockers: list[str]
 

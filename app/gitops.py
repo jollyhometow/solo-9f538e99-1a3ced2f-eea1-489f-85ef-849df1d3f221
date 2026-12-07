@@ -9,12 +9,26 @@ The service answers one question per request:
     layer we re-check whether the *unique* merge base can be established:
 
       * ``git merge-base --all A B`` reports exactly one commit M;
-      * M is not a shallow cut boundary (its parent edges are present);
-      * an independent DAG traversal over the same available graph agrees.
+      * an independent DAG traversal over the same available graph agrees;
+      * **every remaining shallow cut is reachable from M** (it is M itself
+        or an ancestor of M along the truncated graph).  A cut that is *not*
+        below M sits on an end-to-tip path whose hidden region might still
+        contain a nearer or parallel merge base — exactly the case where the
+        first common ancestor found in the truncated graph must not be
+        certified as the unique base.
 
-    If that holds we return M and ``git diff --name-status M B`` (changes from
-    the verified base to the commit side).  Otherwise we return an explicit
-    ``unverified`` result and the caller is told to run the full test suite.
+    Note the deliberate asymmetry with the naive "M must not be a shallow
+    boundary" rule.  It is fine for M itself to sit on the cut with its
+    parent objects missing: nothing older than M can change the answer, so a
+    unique M whose surrounding cuts are all beneath it is certified
+    immediately and fetching stops.  What is *not* fine is an unrelated cut
+    elsewhere on an end-to-tip path, because the history hidden behind it has
+    never been inspected.
+
+    If the criterion holds we return M and ``git diff --name-status M B``
+    (changes from the verified base to the commit side).  Otherwise we return
+    an explicit ``unverified`` result and the caller is told to run the full
+    test suite.
 
 Why layer fetches by parent SHA instead of ``git fetch --deepen=1``?
 
@@ -95,6 +109,7 @@ class ResolveOutcome:
     merge_base_subject: str | None = None
     all_merge_bases: list[str] = field(default_factory=list)
     candidate_is_shallow_boundary: bool | None = None
+    blocking_shallow_cuts: list[str] = field(default_factory=list)
     python_crosscheck_match: bool | None = None
     changed_files: list[dict[str, Any]] = field(default_factory=list)
     diff_stat: dict[str, int] | None = None
@@ -148,11 +163,14 @@ class ResolveOutcome:
             },
             "verification": {
                 "criterion": (
-                    "git merge-base --all 唯一候选 M；M 不在 .git/shallow 截断集合中"
-                    "（其父提交对象均已存在）；内置 DAG 复核结果与 git 一致。"
+                    "git merge-base --all 唯一候选 M；内置 DAG 复核结果与 git 一致；"
+                    "且两端可达的每个 .git/shallow 截断点都等于 M 或位于 M 的祖先方向"
+                    "（M 自身可以仍在截断线上——比 M 更老的历史不会改变基点；"
+                    "但凡有截断点不在 M 的祖先方向，其背后未取历史可能藏着更近或并列基点）。"
                 ),
                 "merge_bases_all": self.all_merge_bases,
                 "candidate_is_shallow_boundary": self.candidate_is_shallow_boundary,
+                "blocking_shallow_cuts": self.blocking_shallow_cuts,
                 "python_crosscheck_match": self.python_crosscheck_match,
                 "blockers": self.blockers,
             },
@@ -308,11 +326,16 @@ class MergeBaseResolver:
 
         Targeted ``git fetch --depth=1 <sha>`` calls add their wanted commits
         to the shallow file but never remove previous boundary entries even
-        after their parents arrive.  We prune every boundary whose parent
-        commit objects are all present (the graft is no longer needed) and
-        ensure the current frontier generations are recorded.  Any remaining
-        boundary is a commit with at least one missing parent, which is
-        exactly where history is still truncated.
+        after their parents arrive.  We prune:
+
+        * root commits (the raw object has no ``parent`` line at all): there
+          is no history behind them to hide, so a graft marker would only
+          produce phantom blocking cuts;
+        * every boundary whose parent commit objects are all present (the
+          graft is no longer needed).
+
+        Any remaining boundary is a non-root commit with at least one missing
+        parent, which is exactly where history is still truncated.
         """
         shallow = self._read_shallow(repo)
         shallow.update(extra)
@@ -322,7 +345,9 @@ class MergeBaseResolver:
                 # Object vanished? Keep the marker out; nothing to graft.
                 continue
             parents = self._raw_parents(sha, repo)
-            if parents and all(self._commit_present(p, repo) for p in parents):
+            if not parents:
+                continue  # true repository root: nothing hidden behind it
+            if all(self._commit_present(p, repo) for p in parents):
                 continue  # full parent edges available -> not a cut anymore
             kept.add(sha)
         self._write_shallow(repo, kept)
@@ -441,12 +466,71 @@ class MergeBaseResolver:
                 maximal.append(c)
         return sorted(maximal)
 
+    def _reachable_from_tips(self, repo: Path, a: str, b: str,
+                             shallow: set[str]) -> set[str]:
+        """Commits reachable from either pinned tip under the shallow grafts.
+
+        Graft semantics mirror ``_python_merge_bases``: a commit listed in
+        ``.git/shallow`` is treated as a root even though its raw object
+        still records parent lines.
+        """
+        cache: dict[str, list[str]] = {}
+
+        def parents_of(sha: str) -> list[str]:
+            if sha in cache:
+                return cache[sha]
+            if sha in shallow:
+                cache[sha] = []
+                return []
+            raw = self._raw_parents(sha, repo)
+            effective = [p for p in raw if self._commit_present(p, repo)]
+            cache[sha] = effective
+            return effective
+
+        seen: set[str] = set()
+        stack = [a, b]
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            stack.extend(parents_of(cur))
+        return seen
+
+    def _is_ancestor_grafted(self, repo: Path, ancestor: str,
+                             descendant: str, shallow: set[str]) -> bool:
+        """Graft-aware ancestor test: parent edges stop at shallow cuts."""
+        cache: dict[str, list[str]] = {}
+
+        def parents_of(sha: str) -> list[str]:
+            if sha in cache:
+                return cache[sha]
+            if sha in shallow:
+                cache[sha] = []
+                return []
+            cache[sha] = [p for p in self._raw_parents(sha, repo)
+                          if self._commit_present(p, repo)]
+            return cache[sha]
+
+        seen: set[str] = set()
+        stack = [descendant]
+        while stack:
+            cur = stack.pop()
+            if cur == ancestor:
+                return True
+            if cur in seen:
+                continue
+            seen.add(cur)
+            stack.extend(parents_of(cur))
+        return False
+
     def _verify(self, repo: Path, a: str, b: str,
                 candidates: list[str]) -> dict[str, Any]:
         shallow = self._read_shallow(repo)
         blockers: list[str] = []
         cross_match: bool | None = None
         boundary_flag: bool | None = None
+        blocking_cuts: list[str] = []
 
         py_mb = self._python_merge_bases(repo, a, b)
         cross_match = set(py_mb) == set(candidates)
@@ -463,11 +547,32 @@ class MergeBaseResolver:
             )
         else:
             m = candidates[0]
+            # Informational only: a candidate may legitimately sit on the cut
+            # as long as every remaining cut is at or beneath it.
             boundary_flag = m in shallow
-            if boundary_flag:
+
+            # The soundness check.  A shallow cut S reachable from either tip
+            # hides everything behind it.  If S is not M itself and not
+            # reachable *from* M in the truncated graph, M cannot see that
+            # hidden region, which could still contain a nearer (descendant)
+            # or parallel (incomparable) maximal common ancestor.  Such a cut
+            # blocks certification; deepening must continue until it either
+            # disappears (its parents arrive) or moves beneath M.
+            reachable = self._reachable_from_tips(repo, a, b, shallow)
+            for cut in sorted(shallow):
+                if cut not in reachable:
+                    continue  # stale marker unrelated to either endpoint
+                if cut == m:
+                    continue  # M on the cut is fine: older history cannot beat M
+                if self._is_ancestor_grafted(repo, m, cut, shallow):
+                    continue  # cut is on M's ancestor side -> hidden part is older than M
+                blocking_cuts.append(cut)
+            if blocking_cuts:
                 blockers.append(
-                    f"候选基点 {m[:10]} 仍位于 .git/shallow 截断边界上，"
-                    "其更老历史未取全，不能排除截断图中存在另一个真正的合并基点。"
+                    f"唯一候选基点 {m[:10]} 之外仍有未对账的浅克隆截断点 "
+                    f"({', '.join(s[:10] for s in blocking_cuts)})：这些截断点位于端点到候选基点"
+                    "的路径上且不是候选基点的祖先，其背后未取到的历史可能包含更近或并列的合并基点，"
+                    "不能把截断图中先找到的公共祖先当成唯一基点。"
                 )
             if not cross_match:
                 blockers.append(
@@ -487,6 +592,7 @@ class MergeBaseResolver:
             "candidates": candidates,
             "python_merge_bases": py_mb,
             "candidate_is_shallow_boundary": boundary_flag,
+            "blocking_shallow_cuts": blocking_cuts,
             "python_crosscheck_match": cross_match,
             "blockers": blockers,
         }
@@ -593,9 +699,12 @@ class MergeBaseResolver:
 
             used = 0
             while used < outcome.budget:
-                # Round-robin one layer per side, target first.  A side that
-                # has already reached a root is skipped and its layer is spent
-                # on the other side instead.
+                # Round-robin one layer per side, target first.  The order is
+                # an implementation policy (target -> source -> target -> ...):
+                # every step is attributed to its side in fetch_log, so the
+                # order can be changed without touching the accounting.  A side
+                # that has already reached a root is skipped and its layer is
+                # spent on the other side instead.
                 preferred: Side = "target" if used % 2 == 0 else "source"
                 if side_at_root(preferred):
                     other: Side = "source" if preferred == "target" else "target"
@@ -628,6 +737,7 @@ class MergeBaseResolver:
             outcome.source_layers = layers["source"]
             outcome.all_merge_bases = verification["candidates"]
             outcome.candidate_is_shallow_boundary = verification["candidate_is_shallow_boundary"]
+            outcome.blocking_shallow_cuts = verification["blocking_shallow_cuts"]
             outcome.python_crosscheck_match = verification["python_crosscheck_match"]
             outcome.blockers = verification["blockers"]
             outcome.status = "unverified"
@@ -645,7 +755,8 @@ class MergeBaseResolver:
                     f"实际补取 {outcome.supplemental_fetch_count} 次），"
                     "仍不能查实唯一合并基点。"
                     + ("；".join(outcome.blockers) if outcome.blockers else "")
-                    + " 浅历史下 git 可能漏报或给出截断边界上的候选，不能据此选测试。"
+                    + " 浅历史下 git 可能漏报基点，或先找到的公共祖先之外仍有未取截断点，"
+                      "不能据此选测试；请在 CI 中跑全量测试。"
                 )
             outcome.elapsed_ms = int((time.monotonic() - started) * 1000)
             return outcome
@@ -662,6 +773,7 @@ class MergeBaseResolver:
             ["log", "-1", "--format=%s", base], cwd=repo).stdout.strip()
         outcome.all_merge_bases = verification["candidates"]
         outcome.candidate_is_shallow_boundary = verification["candidate_is_shallow_boundary"]
+        outcome.blocking_shallow_cuts = verification["blocking_shallow_cuts"]
         outcome.python_crosscheck_match = verification["python_crosscheck_match"]
         outcome.blockers = verification["blockers"]
         outcome.changed_files, outcome.diff_stat = self._changed_files(
